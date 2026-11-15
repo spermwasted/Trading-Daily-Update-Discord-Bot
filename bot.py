@@ -52,12 +52,23 @@ CONFIG_FILE      = "config.json"
 # ══════════════════════════════════════════════════════════════════════════════
 #  🏷️  VERSION  — bump these on every release (see ,version / ,changelog)
 # ══════════════════════════════════════════════════════════════════════════════
-BOT_VERSION  = "6.2.0"
-BOT_BUILD    = 50
-BOT_CODENAME = "Claude & Game Cards"
-BOT_RELEASED = "2026-11-11"
+BOT_VERSION  = "6.3.0"
+BOT_BUILD    = 51
+BOT_CODENAME = "Market Desk Pro"
+BOT_RELEASED = "2026-11-15"
 # newest first — ,changelog pages through this list and the owner is DM'd entry [0] after an upgrade
 BOT_CHANGELOG = [
+    {"version": "6.3.0", "build": 51, "date": "2026-11-15", "name": "Market Desk Pro", "notes": [
+        "🛰️ Twelve Data backup feed — quotes & charts keep working when Yahoo blocks / rate-limits (set TWELVEDATA_API_KEY)",
+        "🧪 ,backtest <sym> <sma|ema|rsi|macd|bb|breakout> — strategy vs buy & hold: equity curve, CAGR, Sharpe, drawdown, win rate",
+        "🔎 ,screener — scan your watchlist / server list / megacaps / crypto for oversold, crosses, breakouts, volume spikes",
+        "🗺️ ,sectors — S&P sector heat map (1D / 1W / 1M) · 🧬 ,correlation — return-correlation matrix card",
+        "📑 Paper orders: ,plimit · ,pstop · ,ptarget (limit / stop-loss / take-profit, filled in the background) · ,porders · ,pcancel",
+        "📊 ,pstats — win rate, profit factor, best/worst trade, most-traded symbol",
+        "🔔 RSI alerts: ,palert BTC rsi below 30",
+        "🌆 Closing recap: ,marketdaily recap on 16:15 — end-of-day wrap, becomes a WEEKLY wrap on Fridays",
+        "📰 Daily brief now includes sector leaders/laggards and per-symbol signal tags",
+    ]},
     {"version": "6.2.0", "build": 50, "date": "2026-11-11", "name": "Claude & Game Cards", "notes": [
         "🤖 AI chat powered by Claude: ,ai · @mention · reply to continue · auto-reply channels · image understanding",
         "🌐 Live web search for current questions (with sources) · per-server effort, persona, daily quota",
@@ -34384,7 +34395,8 @@ async def _vs_on_ready():
 # ══════════════════════════════════════════════════════════════════════════════
 #  📈  MARKET DESK  (added in bot-48 / v6.0.0) — the trading daily-update system
 #  ─────────────────────────────────────────────────────────────────────────────
-#  DATA     Yahoo Finance chart API (stocks, ETFs, indices, futures, FX, crypto — no key),
+#  DATA     Yahoo Finance chart API (stocks, ETFs, indices, futures, FX, crypto — no key), with an
+#           automatic Twelve Data backup feed (v6.3.0, env TWELVEDATA_API_KEY) + 5-min circuit breaker,
 #           CoinGecko (crypto movers / global), alternative.me (Fear & Greed). One shared,
 #           cached, 429-aware HTTP layer (the Lookup Hub's _lk_get), query1 → query2 failover,
 #           smart symbol resolution (btc → BTC-USD, gold → GC=F, eurusd → EURUSD=X, spx → ^GSPC).
@@ -34513,6 +34525,9 @@ def _md_daily_cfg(gid) -> dict:
     d.setdefault("weekdays_only", True)
     d.setdefault("role_id", None)
     d.setdefault("last", None)
+    d.setdefault("recap", False)            # closing recap (v6.3.0) — same channel / tz / days as the brief
+    d.setdefault("recap_time", "16:15")
+    d.setdefault("recap_last", None)
     return d
 
 
@@ -34624,6 +34639,7 @@ class MDSeries:
     day_hi: float | None = None
     day_lo: float | None = None
     day_vol: float | None = None
+    source: str = "Yahoo"
 
     @property
     def change(self):
@@ -34695,6 +34711,13 @@ async def _md_json(url: str, params: dict | None = None, ttl: int = 60):
         raise MarketError(str(exc)) from None
 
 
+_MD_YH_DOWN = {"until": 0.0}              # circuit breaker: skip Yahoo for a while after it fails hard
+
+
+def _md_yahoo_down() -> bool:
+    return bool(_TD_KEY) and time.time() < _MD_YH_DOWN["until"]
+
+
 async def _md_chart_raw(symbol: str, rng: str, interval: str, ttl: int) -> dict:
     last = None
     for host in _MD_YH_HOSTS:
@@ -34706,6 +34729,8 @@ async def _md_chart_raw(symbol: str, rng: str, interval: str, ttl: int) -> dict:
             last = exc
             if "Nothing found" in str(exc):               # a 404 is a real "unknown symbol" — don't retry
                 break
+    if last is not None and "Nothing found" not in str(last):
+        _MD_YH_DOWN["until"] = time.time() + 300           # both hosts failed → use the backup feed for 5 min
     raise last or MarketError("Market data provider unavailable.")
 
 
@@ -34717,22 +34742,166 @@ async def md_series(raw: str, rng_key: str = "5d") -> MDSeries:
     cands = [c for c in cands if _MD_SYM_RE.match(c)]
     if not cands:
         raise MarketError(f"`{raw[:20]}` doesn't look like a ticker.")
+
+    def _remember(sym):
+        _MD_RESOLVED[up] = sym
+        if len(_MD_RESOLVED) > 2000:
+            _MD_RESOLVED.clear()
+
+    async def _via_twelvedata():
+        """Backup feed — tries each candidate Twelve Data can express. Returns None if none could."""
+        nonlocal last
+        for sym in cands:
+            if md_td_symbol(sym) is None:
+                continue
+            try:
+                s = await md_td_series(sym, rng_key)
+                _remember(sym)
+                return s
+            except MarketError as exc:
+                last = last or exc
+        return None
+
     last = None
-    for sym in cands:
+    if _TD_KEY and _TD_PRIMARY:
+        s = await _via_twelvedata()
+        if s is not None:
+            return s
+    for sym in ([] if _md_yahoo_down() else cands):
         try:
             async with _MD_SEM:
                 data = await _md_chart_raw(sym, rng, interval, ttl)
             s = md_parse_chart(data, sym)
             if not s.c and rng_key not in ("1d",):
                 raise MarketError(f"No history for `{sym}`.")
-            _MD_RESOLVED[up] = sym
-            if len(_MD_RESOLVED) > 2000:
-                _MD_RESOLVED.clear()
+            _remember(sym)
             return s
         except MarketError as exc:
             last = exc
+            if _md_yahoo_down():                              # breaker just tripped — stop hammering Yahoo
+                break
+    if _TD_KEY and not _TD_PRIMARY:                       # Yahoo blocked / rate-limited / unknown → backup feed
+        s = await _via_twelvedata()
+        if s is not None:
+            return s
     raise MarketError(f"Couldn't find **{raw[:20]}**. Try a ticker like `AAPL`, `BTC`, `EURUSD`, `GOLD`, `^GSPC`."
-                      if last and "Nothing found" in str(last) else str(last))
+                      if last and "Nothing found" in str(last) else str(last or "Market data provider unavailable."))
+
+
+# ───────────────────────── Twelve Data backup provider (added in v6.3.0) ─────────────────────────
+# Used automatically when Yahoo fails (blocked host, 429s, outages). Needs a free key from
+# twelvedata.com in the env var TWELVEDATA_API_KEY. Set MARKET_PROVIDER=twelvedata to make it primary.
+# The key is sent in the Authorization header, never in the URL, so it can't leak into logs.
+_TD_KEY = (os.environ.get("TWELVEDATA_API_KEY") or "").strip()
+_TD_PRIMARY = (os.environ.get("MARKET_PROVIDER") or "").strip().lower() in ("twelvedata", "twelve", "td")
+_TD_BASE = "https://api.twelvedata.com"
+_TD_SEM = asyncio.Semaphore(2)                     # free tier: 8 requests / minute — stay gentle
+_TD_INDEX = {"^GSPC": "SPX", "^IXIC": "IXIC", "^DJI": "DJI", "^NDX": "NDX", "^RUT": "RUT", "^VIX": "VIX"}
+_TD_FUT = {"GC=F": "XAU/USD", "SI=F": "XAG/USD", "CL=F": "WTI/USD", "BZ=F": "XBR/USD"}
+_TD_SUFFIX = {".NS": "NSE", ".BO": "BSE", ".L": "LSE", ".TO": "TSX", ".DE": "XETR", ".KA": "PSX",
+              ".HK": "HKEX", ".T": "JPX", ".AX": "ASX", ".PA": "Euronext"}
+# range key → (interval, outputsize)   (ytd is computed at call time)
+_TD_RANGES = {"1d": ("5min", 78), "5d": ("30min", 70), "1mo": ("1h", 160), "3mo": ("1day", 66),
+              "6mo": ("1day", 128), "ytd": ("1day", None), "1y": ("1day", 252), "2y": ("1week", 105),
+              "5y": ("1week", 261), "max": ("1month", 5000)}
+_TD_KINDS = {"Digital Currency": "CRYPTOCURRENCY", "Physical Currency": "CURRENCY", "Common Stock": "EQUITY",
+             "ETF": "ETF", "Index": "INDEX"}
+
+
+def md_td_symbol(ysym: str):
+    """Yahoo-style symbol → (twelve data symbol, exchange | None), or None when TD can't express it."""
+    s = (ysym or "").upper()
+    if s in _TD_INDEX:
+        return _TD_INDEX[s], None
+    if s in _TD_FUT:
+        return _TD_FUT[s], None
+    if s.startswith("^") or s.endswith("=F") or s == "DX-Y.NYB":
+        return None
+    if s.endswith("=X") and len(s) == 8:                       # EURUSD=X
+        return f"{s[:3]}/{s[3:6]}", None
+    if "-" in s:                                               # BTC-USD
+        a, _, b = s.partition("-")
+        return (f"{a}/{b}", None) if a and b.isalpha() and len(b) <= 4 else None
+    for suf, ex in _TD_SUFFIX.items():
+        if s.endswith(suf):
+            return s[:-len(suf)], ex
+    if "." in s:
+        return None
+    return s, None
+
+
+def md_td_parse(data: dict, ysym: str, rng_key: str) -> MDSeries:
+    """Twelve Data /time_series JSON → MDSeries (values arrive newest-first)."""
+    if not isinstance(data, dict):
+        raise MarketError("Twelve Data returned nothing.")
+    if data.get("status") == "error" or data.get("code"):
+        code = data.get("code")
+        if code == 429:
+            raise MarketError("Backup data feed is rate-limited — try again in a minute.")
+        if code in (401, 403):
+            raise MarketError("Backup data feed rejected the API key (check TWELVEDATA_API_KEY).")
+        raise MarketError(f"`{ysym}` — Nothing found on the backup feed." if code in (400, 404)
+                          else f"Backup feed error: {str(data.get('message') or code)[:120]}")
+    meta = data.get("meta") or {}
+    tzname = meta.get("exchange_timezone") or "UTC"
+    try:
+        z = ZoneInfo(tzname)
+    except Exception:
+        z, tzname = timezone.utc, "UTC"
+    T, O, H, L, C, V = [], [], [], [], [], []
+    for row in reversed(data.get("values") or []):
+        try:
+            raw_dt = row["datetime"]
+            fmt = "%Y-%m-%d %H:%M:%S" if " " in raw_dt else "%Y-%m-%d"
+            t = datetime.strptime(raw_dt, fmt).replace(tzinfo=z)
+            o_, h_, l_, c_ = (float(row[k]) for k in ("open", "high", "low", "close"))
+        except (KeyError, ValueError, TypeError):
+            continue
+        T.append(int(t.timestamp())); O.append(o_); H.append(max(h_, o_, c_)); L.append(min(l_, o_, c_)); C.append(c_)
+        try:
+            V.append(float(row.get("volume") or 0))
+        except (TypeError, ValueError):
+            V.append(0.0)
+    if not C:
+        raise MarketError(f"No data for `{ysym}` on the backup feed.")
+    kind = _TD_KINDS.get(meta.get("type") or "", (meta.get("type") or "").upper())
+    if kind == "CRYPTOCURRENCY" or "/" in (meta.get("symbol") or ""):
+        currency = meta.get("currency_quote") or "USD"
+    else:
+        currency = meta.get("currency") or "USD"
+    daily = _TD_RANGES.get(rng_key, ("1day", 0))[0] == "1day"
+    return MDSeries(symbol=ysym, name=ysym, currency=currency, exchange=meta.get("exchange") or "",
+                    kind=kind, tz=tzname, price=C[-1], prev_close=C[-2] if daily and len(C) >= 2 else None,
+                    ts=T, o=O, h=H, l=L, c=C, v=V, source="Twelve Data")
+
+
+async def md_td_series(ysym: str, rng_key: str) -> MDSeries:
+    if not _TD_KEY:
+        raise MarketError("Backup data feed isn't configured.")
+    mapped = md_td_symbol(ysym)
+    if mapped is None:
+        raise MarketError(f"`{ysym}` isn't available on the backup feed.")
+    sym, exch = mapped
+    interval, size = _TD_RANGES.get(rng_key, ("1day", 128))
+    if size is None:                                           # ytd
+        size = max(5, int((datetime.now(timezone.utc) - datetime(datetime.now(timezone.utc).year, 1, 1,
+                                                                    tzinfo=timezone.utc)).days * 5 / 7) + 5)
+    params = {"symbol": sym, "interval": interval, "outputsize": size}
+    if exch:
+        params["exchange"] = exch
+    ttl = MD_RANGES.get(rng_key, (None, None, 300))[2]
+    async with _TD_SEM:
+        try:
+            data = await _lk_get(f"{_TD_BASE}/time_series", params=params,
+                                 headers={"Authorization": f"apikey {_TD_KEY}", "Accept": "application/json"}, ttl=ttl)
+        except LookupFail as exc:
+            raise MarketError(f"Backup feed: {exc}") from None
+    try:
+        return md_td_parse(data, ysym, rng_key)
+    except MarketError:
+        # Twelve Data reports errors with HTTP 200 — don't let the shared cache keep serving them
+        _LK_CACHE.pop((f"{_TD_BASE}/time_series", tuple(sorted(params.items())), False), None)
+        raise
 
 
 async def md_quote_daily(raw: str) -> MDSeries:
@@ -35535,7 +35704,8 @@ async def cmd_md_stock(ctx, *, symbol: str):
     fields.append(("Type", f"{(s.kind or '—').title()} · {s.exchange or '—'}", True))
     e = _md_embed(f"{s.display} — {s.name}"[:240], f"# {md_fmt_price(s.price)} {s.currency}",
                   C_GREEN if (s.pct or 0) >= 0 else C_DARKRED, fields,
-                  footer=f"{ctx.clean_prefix}chart {s.display} · {ctx.clean_prefix}technicals {s.display} · {MD_DISCLAIMER}")
+                  footer=f"{ctx.clean_prefix}chart {s.display} · {ctx.clean_prefix}technicals {s.display} · "
+                         f"via {s.source} · {MD_DISCLAIMER}")
     await send_v2(ctx, e)
 
 
@@ -35847,9 +36017,24 @@ async def cmd_md_watch_clear(ctx):
 
 # ═════════════════════════ 🔔 price alerts ═════════════════════════
 def md_parse_alert(args: list) -> tuple:
-    """['BTC','above','70k'] / ['AAPL','<','150'] / ['TSLA','move','5%'] → (sym, op, value)."""
+    """['BTC','above','70k'] / ['AAPL','<','150'] / ['TSLA','move','5%'] / ['BTC','rsi','below','30']
+    → (sym, op, value). RSI alerts come back as op 'rsi_above' / 'rsi_below'."""
     if len(args) < 3:
-        raise MarketError("Usage: `palert <symbol> above|below <price>` or `palert <symbol> move <percent>%`")
+        raise MarketError("Usage: `palert <symbol> above|below <price>` · `palert <symbol> move <percent>%` · "
+                          "`palert <symbol> rsi above|below <level>`")
+    if args[1].lower() == "rsi":
+        if len(args) < 4:
+            raise MarketError("Usage: `palert <symbol> rsi above|below <level>` — e.g. `palert BTC rsi below 30`")
+        side = {">": "above", "over": "above", "<": "below", "under": "below"}.get(args[2].lower(), args[2].lower())
+        if side not in ("above", "below"):
+            raise MarketError("RSI condition must be `above` or `below`.")
+        try:
+            lvl = float(args[3])
+        except ValueError:
+            raise MarketError(f"`{args[3]}` isn't an RSI level.")
+        if not 1 <= lvl <= 99:
+            raise MarketError("RSI level must be between 1 and 99.")
+        return args[0], f"rsi_{side}", lvl
     sym, op, val = args[0], args[1].lower(), args[2].lower().replace(",", "")
     op = {">": "above", ">=": "above", "over": "above", "<": "below", "<=": "below", "under": "below",
           "±": "move", "change": "move", "moves": "move"}.get(op, op)
@@ -35869,8 +36054,12 @@ def md_parse_alert(args: list) -> tuple:
     return sym, op, num
 
 
-def md_alert_hit(alert: dict, price: float) -> bool:
+def md_alert_hit(alert: dict, price: float, rsi: float | None = None) -> bool:
     op, tgt = alert["op"], alert["target"]
+    if op.startswith("rsi_"):
+        if rsi is None:
+            return False
+        return rsi >= tgt if op == "rsi_above" else rsi <= tgt
     if op == "above":
         return price >= tgt
     if op == "below":
@@ -35880,6 +36069,8 @@ def md_alert_hit(alert: dict, price: float) -> bool:
 
 
 def _md_alert_desc(a: dict) -> str:
+    if a["op"].startswith("rsi_"):
+        return f"**{a['label']}** RSI14 (daily) {'≥' if a['op'] == 'rsi_above' else '≤'} `{a['target']:g}`"
     if a["op"] == "move":
         return f"**{a['label']}** moves ±{a['target']:g}% from `{md_fmt_price(a.get('ref'))}`"
     return f"**{a['label']}** {'≥' if a['op'] == 'above' else '≤'} `{md_fmt_price(a['target'])}`"
@@ -35897,9 +36088,15 @@ async def cmd_md_alert(ctx, *args: str):
     if len(_MD["alerts"]) >= MD_MAX_ALERTS_GLOBAL:
         raise MarketError("The alert queue is full right now — try again later.")
     async with ctx.typing():
-        s = await md_series(sym_raw, "5d")
+        s = await md_series(sym_raw, "3mo" if op.startswith("rsi_") else "5d")
     if op == "above" and s.price >= num or op == "below" and s.price <= num:
         raise MarketError(f"{s.display} is already at `{md_fmt_price(s.price)}` — that alert would fire instantly.")
+    if op.startswith("rsi_"):
+        now_rsi = _md_last(md_rsi(s.c, 14))
+        if now_rsi is None:
+            raise MarketError(f"Not enough daily history for {s.display}'s RSI.")
+        if md_alert_hit({"op": op, "target": num}, s.price, now_rsi):
+            raise MarketError(f"{s.display}'s RSI is already `{now_rsi:.1f}` — that alert would fire instantly.")
     _MD["seq"] = int(_MD.get("seq", 0)) + 1
     a = {"id": _MD["seq"], "uid": ctx.author.id, "gid": ctx.guild.id if ctx.guild else None,
          "cid": ctx.channel.id, "sym": s.symbol, "label": s.display, "op": op, "target": num,
@@ -35946,6 +36143,8 @@ async def cmd_md_alerts_short(ctx):
 
 async def _md_deliver_alert(a: dict, price: float):
     desc = f"{_md_alert_desc(a)}\nNow **{md_fmt_price(price)}** · set <t:{int(a['created'])}:R>"
+    if a["op"].startswith("rsi_"):
+        desc += f"\n-# use `chart {a['label']}` or `technicals {a['label']}` for the full picture"
     e = _md_embed("🔔 Price alert triggered", desc, C_GOLD, footer=f"alert #{a['id']} · {MD_DISCLAIMER}")
     user = bot.get_user(a["uid"])
     try:
@@ -35973,14 +36172,16 @@ async def _md_alert_loop():
     for a in alerts:
         by_sym.setdefault(a["sym"], []).append(a)
     syms = list(by_sym)[:60]                                  # bounded work per tick
-    res = await md_many(syms, lambda x: md_series(x, "1d"))
+    rsi_syms = [x for x in syms if any(a["op"].startswith("rsi_") for a in by_sym[x])]
+    res = await md_many(syms, lambda x: md_series(x, "3mo" if x in rsi_syms else "1d"))
     fired = []
     for sym in syms:
         s = res[sym]
         if isinstance(s, BaseException):
             continue
+        rsi = _md_last(md_rsi(s.c, 14)) if sym in rsi_syms else None
         for a in by_sym[sym]:
-            if md_alert_hit(a, s.price):
+            if md_alert_hit(a, s.price, rsi):
                 fired.append((a, s.price))
     if not fired:
         return
@@ -36020,9 +36221,64 @@ async def md_portfolio_value(pf: dict) -> tuple:
     return equity, rows, failed
 
 
-def _md_trade_log(pf, side, sym, qty, price):
-    pf["trades"].append({"t": time.time(), "side": side, "sym": sym, "qty": qty, "px": price})
+def _md_trade_log(pf, side, sym, qty, price, pnl=None, via=None):
+    row = {"t": time.time(), "side": side, "sym": sym, "qty": qty, "px": price}
+    if pnl is not None:
+        row["pnl"] = round(pnl, 6)
+    if via:
+        row["via"] = via
+    pf["trades"].append(row)
     del pf["trades"][:-200]
+
+
+def md_buy_qty(kind: str, val: float, px: float, cash: float) -> float:
+    """Amount spec → units to buy. '%' means percent of available cash."""
+    q = val if kind == "qty" else val / px if kind == "usd" else cash * val / 100 / px
+    return round(q, 8)
+
+
+def md_sell_qty(kind: str, val: float, px: float, held: float) -> float:
+    """Amount spec → units to sell. '%' means percent of the position."""
+    q = val if kind == "qty" else val / px if kind == "usd" else held * val / 100
+    return min(round(q, 8), held)
+
+
+def md_exec_buy(pf: dict, sym: str, qty: float, px: float, via: str = None) -> dict:
+    """Fill a paper BUY (caller holds the user's lock). Raises MarketError on bad size / no cash."""
+    qty = round(qty, 8)
+    cost = qty * px
+    if qty <= 0:
+        raise MarketError("That's less than the smallest tradable amount.")
+    if cost > pf["cash"] + 1e-6:
+        raise MarketError(f"Not enough virtual cash: need {md_money(cost)}, have {md_money(pf['cash'])}.")
+    pos = pf["pos"].setdefault(sym, {"qty": 0.0, "avg": 0.0})
+    new_qty = pos["qty"] + qty
+    pos["avg"] = (pos["qty"] * pos["avg"] + cost) / new_qty
+    pos["qty"] = round(new_qty, 8)
+    pf["cash"] = round(pf["cash"] - cost, 6)
+    _md_trade_log(pf, "BUY", sym, qty, px, via=via)
+    _md_mark()
+    return {"qty": qty, "cost": cost, "pos": pos}
+
+
+def md_exec_sell(pf: dict, sym: str, qty: float, px: float, via: str = None) -> dict:
+    """Fill a paper SELL (caller holds the user's lock). Sells at most the held quantity."""
+    pos = pf["pos"].get(sym)
+    if not pos:
+        raise MarketError(f"No open position in {sym}.")
+    qty = min(round(qty, 8), pos["qty"])
+    if qty <= 0:
+        raise MarketError("Nothing to sell.")
+    proceeds = qty * px
+    pnl = (px - pos["avg"]) * qty
+    pos["qty"] = round(pos["qty"] - qty, 8)
+    if pos["qty"] <= 1e-8:
+        pf["pos"].pop(sym, None)
+    pf["cash"] = round(pf["cash"] + proceeds, 6)
+    pf["realized"] = pf.get("realized", 0.0) + pnl
+    _md_trade_log(pf, "SELL", sym, qty, px, pnl=pnl, via=via)
+    _md_mark()
+    return {"qty": qty, "proceeds": proceeds, "pnl": pnl, "pos": pf["pos"].get(sym)}
 
 
 @_md_cmd("pbuy", aliases=["paperbuy", "pb"], cooldown=(1, 3.0))
@@ -36032,25 +36288,8 @@ async def cmd_md_pbuy(ctx, symbol: str, amount: str):
     async with _md_lock(ctx.author.id):
         s, px = await _md_price_usd(symbol)
         pf = _md_pf(ctx.author.id)
-        if kind == "qty":
-            qty = val
-        elif kind == "usd":
-            qty = val / px
-        else:
-            qty = pf["cash"] * val / 100 / px
-        qty = round(qty, 8)
-        cost = qty * px
-        if qty <= 0:
-            raise MarketError("That's less than the smallest tradable amount.")
-        if cost > pf["cash"] + 1e-6:
-            raise MarketError(f"Not enough virtual cash: need {md_money(cost)}, have {md_money(pf['cash'])}.")
-        pos = pf["pos"].setdefault(s.symbol, {"qty": 0.0, "avg": 0.0})
-        new_qty = pos["qty"] + qty
-        pos["avg"] = (pos["qty"] * pos["avg"] + cost) / new_qty
-        pos["qty"] = round(new_qty, 8)
-        pf["cash"] = round(pf["cash"] - cost, 6)
-        _md_trade_log(pf, "BUY", s.symbol, qty, px)
-        _md_mark()
+        fill = md_exec_buy(pf, s.symbol, md_buy_qty(kind, val, px, pf["cash"]), px)
+        qty, cost, pos = fill["qty"], fill["cost"], fill["pos"]
         _md_flush()
     await send_v2(ctx, _md_embed("🧾 Paper BUY filled",
                                  f"**{qty:g} {s.display}** @ `{md_fmt_price(px)}` USD = **{md_money(cost)}**",
@@ -36070,19 +36309,8 @@ async def cmd_md_psell(ctx, symbol: str, amount: str = "all"):
             raise MarketError(f"You don't hold **{symbol[:20]}**. See `{ctx.clean_prefix}portfolio`.")
         pos = pf["pos"][key]
         s, px = await _md_price_usd(key)
-        qty = {"qty": val, "usd": val / px, "pct": pos["qty"] * val / 100}[kind]
-        qty = min(round(qty, 8), pos["qty"])
-        if qty <= 0:
-            raise MarketError("Nothing to sell.")
-        proceeds = qty * px
-        pnl = (px - pos["avg"]) * qty
-        pos["qty"] = round(pos["qty"] - qty, 8)
-        if pos["qty"] <= 1e-8:
-            pf["pos"].pop(key, None)
-        pf["cash"] = round(pf["cash"] + proceeds, 6)
-        pf["realized"] = pf.get("realized", 0.0) + pnl
-        _md_trade_log(pf, "SELL", key, qty, px)
-        _md_mark()
+        fill = md_exec_sell(pf, key, md_sell_qty(kind, val, px, pos["qty"]), px)
+        qty, proceeds, pnl = fill["qty"], fill["proceeds"], fill["pnl"]
         _md_flush()
     await send_v2(ctx, _md_embed("🧾 Paper SELL filled",
                                  f"**{qty:g} {s.display}** @ `{md_fmt_price(px)}` USD = **{md_money(proceeds)}**",
@@ -36232,10 +36460,10 @@ async def md_build_brief(cfg: dict) -> tuple:
     """→ (embed, png bytes). Every section fails soft so one dead provider can't kill the brief."""
     watch = list(dict.fromkeys(cfg.get("symbols") or MD_DEFAULT_DAILY))[:12]
     core_syms = [s for _, s in _MD_BRIEF_CORE]
-    core, wres, fng, movers = await asyncio.gather(
+    core, wres, fng, movers, sectors = await asyncio.gather(
         md_many(core_syms),
         md_many(watch, lambda x: md_series(x, "1y")),
-        md_fear_greed(), md_crypto_markets(), return_exceptions=True)
+        md_fear_greed(), md_crypto_markets(), mx_sector_perf(), return_exceptions=True)
     tz = ZoneInfo(cfg.get("tz") or "UTC")
     now = datetime.now(tz)
     fields = []
@@ -36256,7 +36484,9 @@ async def md_build_brief(cfg: dict) -> tuple:
             tiles.append((lab, md_fmt_price(s.price), s.pct))
             sig = f" · {md_score_emoji(a['score'])} {a['label']}" if a else ""
             rsi = f" · RSI {a['rsi']:.0f}" if a and a["rsi"] is not None else ""
-            wl.append(f"{md_arrow(s.pct)} **{lab}** `{md_fmt_price(s.price)}` {md_fmt_pct(s.pct)}{rsi}{sig}")
+            tags = mx_signal_tags(s, a)[:1] if a else []
+            tag_txt = (" · " + " ".join(f"{em} {tx}" for em, tx, _ in tags)) if tags else ""
+            wl.append(f"{md_arrow(s.pct)} **{lab}** `{md_fmt_price(s.price)}` {md_fmt_pct(s.pct)}{rsi}{sig}{tag_txt}")
             if a:
                 scored.append((a["score"], lab))
     if wl:
@@ -36273,6 +36503,12 @@ async def md_build_brief(cfg: dict) -> tuple:
                            "🟢 " + " · ".join(f"{r['symbol'].upper()} {r['price_change_percentage_24h']:+.1f}%" for r in rows[:3]) +
                            "\n🔴 " + " · ".join(f"{r['symbol'].upper()} {r['price_change_percentage_24h']:+.1f}%" for r in rows[::-1][:3]),
                            False))
+    if not isinstance(sectors, BaseException) and sectors:
+        ranked = sorted((r for r in sectors if r["d1"] is not None), key=lambda r: r["d1"], reverse=True)
+        if ranked:
+            fields.append(("Sectors (1D)",
+                           "🟢 " + " · ".join(f"{r['name']} {r['d1']:+.1f}%" for r in ranked[:3]) +
+                           "\n🔴 " + " · ".join(f"{r['name']} {r['d1']:+.1f}%" for r in ranked[::-1][:3]), False))
     mood = ""
     if not isinstance(fng, BaseException):
         v, cls, _ = fng[0]
@@ -36394,9 +36630,12 @@ def _md_daily_status(ctx, cfg) -> discord.Embed:
                          ("Channel", ch, True), ("Time", f"`{cfg['time']}` {cfg['tz']}", True),
                          ("Days", "Mon–Fri" if cfg.get("weekdays_only", True) else "Every day", True),
                          ("Ping", role, True), ("Next post", nxt or "—", False),
+                         ("Closing recap", (f"🟢 `{cfg.get('recap_time', '16:15')}` {cfg['tz']} · weekly wrap on Fridays"
+                                            if cfg.get("recap") else f"🔴 off — `{p}marketdaily recap on 16:15`"), False),
                          ("Symbols", " ".join(f"`{s}`" for s in cfg["symbols"]) or "—", False),
                          ("Commands", f"`{p}marketdaily setup #ch [HH:MM] [tz]` · `time` · `symbols add/remove` · "
-                                      f"`role` · `weekdays on|off` · `now` · `off`", False)], footer=None)
+                                      f"`role` · `weekdays on|off` · `recap on|off [HH:MM]` · `recap now` · `now` · `off`",
+                          False)], footer=None)
 
 
 @_md_cmd("marketdaily", aliases=["dailyupdate", "mdaily", "dailybrief"], cooldown=(1, 4.0), group=True)
@@ -36541,18 +36780,21 @@ HELP_PAGES["market_desk"] = {
         "`⟦P⟧market` (`mkt`) — indices, crypto, macro & Fear/Greed snapshot\n"
         "`⟦P⟧stock <symbol>` (`q`) — live quote · stocks, ETFs, indices, FX, futures, crypto\n"
         "`⟦P⟧chart <symbol> [range]` — candles + SMA20/50 + Bollinger + volume + RSI, range buttons\n"
-        "`⟦P⟧compare <sym> <sym> … [range]` — normalised performance race\n"
-        "`⟦P⟧technicals <symbol>` (`analyze`) — RSI, MACD, SMAs, ATR, Stoch + composite signal\n"
-        "`⟦P⟧pivots <symbol>` — classic & Fibonacci pivot levels\n"
+        "`⟦P⟧technicals <symbol>` · `⟦P⟧pivots <symbol>` · `⟦P⟧compare <sym> <sym> … [range]`\n"
+        "✨ `⟦P⟧backtest <sym> [sma|ema|rsi|macd|bb|breakout] [p1 p2] [range]` — strategy vs buy & hold\n"
+        "✨ `⟦P⟧screener [watchlist|server|megacaps|crypto|etfs|syms…] [oversold|breakout|cross|bullish…]`\n"
+        "✨ `⟦P⟧sectors [1d|1w|1m]` · `⟦P⟧correlation <syms…> [range]`\n"
         "`⟦P⟧movers` · `⟦P⟧feargreed` (`fng`) · `⟦P⟧marketclock` (`sessions`)\n"
         "**Watchlist:** `⟦P⟧watchlist` · `⟦P⟧watchlist add <syms>` · `remove` · `clear`\n"
-        "**Alerts:** `⟦P⟧palert <sym> above|below <price>` · `⟦P⟧palert <sym> move 5%` · `⟦P⟧palerts` · `⟦P⟧palert remove <id>`\n"
+        "**Alerts:** `⟦P⟧palert <sym> above|below <price>` · `move 5%` · ✨ `rsi below 30` · `⟦P⟧palerts` · `⟦P⟧palert remove <id>`\n"
         "**Paper trading ($100k):** `⟦P⟧pbuy <sym> <qty|$amt|%>` · `⟦P⟧psell <sym> [amt|all]` · `⟦P⟧portfolio` (`pf`) · "
-        "`⟦P⟧ptrades` · `⟦P⟧pleaderboard` (`plb`) · `⟦P⟧paperreset confirm`\n"
+        "`⟦P⟧ptrades` · `⟦P⟧pleaderboard` (`plb`) · ✨ `⟦P⟧pstats` · `⟦P⟧paperreset confirm`\n"
+        "✨ **Orders:** `⟦P⟧plimit buy|sell <sym> <amt> <price>` · `⟦P⟧pstop <sym> <price> [amt]` · "
+        "`⟦P⟧ptarget <sym> <price> [amt]` · `⟦P⟧porders` · `⟦P⟧pcancel <id|all>`\n"
         "**Calculators:** `⟦P⟧positionsize <acct> <risk%> <entry> <stop>` · `⟦P⟧riskreward <entry> <stop> <target>` · "
         "`⟦P⟧pnl <entry> <exit> <qty> [short]` · `⟦P⟧compound <amt> <rate%> <years> [monthly]`\n"
         "**Daily brief (admin):** `⟦P⟧marketdaily setup #channel 09:30 America/New_York` · `time` · `symbols add/remove` · "
-        "`role @role` · `weekdays on|off` · `now` · `off`\n"
+        "`role @role` · `weekdays on|off` · `now` · `off` · ✨ `recap on 16:15` · `recap now` · `recap weekly`\n"
         "**Bot:** `⟦P⟧version` (`ver`) · `⟦P⟧version history` · `⟦P⟧changelog [version|all]`\n"
         "-# Ranges: 1d 5d 1mo 3mo 6mo ytd 1y 2y 5y max · symbols: AAPL, BTC, ETH, EURUSD, GOLD, OIL, SPX, ^GSPC, RELIANCE.NS …\n"
         "-# Not financial advice. Data may be delayed."
@@ -36565,6 +36807,1024 @@ HELP_CATEGORY_BLURB["market_desk"] = "quotes, charts, technicals, alerts, paper 
 if not any(sec[0] == "markets" for sec in HELP_SECTIONS):
     HELP_SECTIONS.insert(3, ("markets", "📈", "Markets & Trading", ["market_desk"]))
 HELP_NEW.add("market_desk")
+_COMMAND_META_CACHE = None
+
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  📈  MARKET DESK PRO  (added in bot-51 / v6.3.0) — deeper analysis + smarter paper trading
+#  ─────────────────────────────────────────────────────────────────────────────
+#  ,backtest <sym> [strategy] [p1 p2] [range]   strategy vs buy & hold (equity chart + stats)
+#  ,screener [watchlist|server|megacaps|crypto|etfs|sym…] [filter]   signal scan
+#  ,sectors [1d|1w|1m]                          S&P sector heat map
+#  ,correlation <sym> <sym> … [range]           return-correlation matrix card
+#  ,plimit · ,pstop · ,ptarget · ,porders · ,pcancel   pending paper orders (background fills)
+#  ,pstats [@user]                              paper-trading performance stats
+#  ,marketdaily recap on|off|now [HH:MM]        end-of-day recap (weekly wrap on Fridays)
+#  Pure engines (mx_*) are separated from Discord plumbing so they can be unit-tested.
+# ══════════════════════════════════════════════════════════════════════════════
+_MD.setdefault("orders", [])
+MD_MAX_ORDERS = 20
+MD_ORDER_TTL = 30 * 86400                 # pending paper orders expire after 30 days
+
+_MX_SECTORS = [("Tech", "XLK"), ("Financials", "XLF"), ("Health", "XLV"), ("Energy", "XLE"),
+               ("Cons. Disc.", "XLY"), ("Staples", "XLP"), ("Industrials", "XLI"), ("Materials", "XLB"),
+               ("Utilities", "XLU"), ("Real Estate", "XLRE"), ("Comms", "XLC")]
+_MX_UNIVERSES = {
+    "megacaps": ["AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META", "TSLA", "AVGO", "BRK-B", "JPM", "LLY", "V",
+                 "XOM", "UNH", "NFLX", "AMD"],
+    "crypto": ["BTC-USD", "ETH-USD", "SOL-USD", "BNB-USD", "XRP-USD", "DOGE-USD", "ADA-USD", "AVAX-USD",
+               "LINK-USD", "DOT-USD", "LTC-USD", "TRX-USD"],
+    "etfs": ["SPY", "QQQ", "IWM", "DIA", "GLD", "SLV", "TLT", "USO", "XLK", "XLF", "XLE", "ARKK"],
+}
+_MX_UNIVERSE_ALIASES = {"stocks": "megacaps", "mega": "megacaps", "big": "megacaps", "coins": "crypto",
+                        "etf": "etfs", "wl": "watchlist", "mine": "watchlist", "daily": "server", "guild": "server"}
+_MX_FILTERS = {"oversold", "overbought", "breakout", "breakdown", "cross", "bullish", "bearish", "volume", "high", "low"}
+MX_STRATEGIES = {
+    "sma": "SMA crossover", "ema": "EMA crossover", "rsi": "RSI mean-reversion",
+    "macd": "MACD trend", "bb": "Bollinger bounce", "breakout": "Donchian breakout",
+}
+_MX_STRAT_ALIASES = {"ma": "sma", "cross": "sma", "golden": "sma", "bollinger": "bb", "bands": "bb",
+                     "donchian": "breakout", "turtle": "breakout", "meanrev": "rsi", "trend": "macd"}
+
+
+# ───────────────────────── signal tags (pure) ─────────────────────────
+def mx_period_pct(c, bars: int):
+    """% change over the last `bars` bars (None if not enough data)."""
+    if len(c) <= bars or not c[-1 - bars]:
+        return None
+    return (c[-1] / c[-1 - bars] - 1) * 100
+
+
+def _mx_crossed(fast, slow, look: int = 5) -> int:
+    """+1 if fast crossed above slow in the last `look` bars, -1 if below, 0 otherwise (most recent wins)."""
+    n = len(fast)
+    for i in range(n - 1, max(0, n - look) - 1, -1):
+        if i < 1:
+            break
+        f0, s0, f1, s1 = fast[i - 1], slow[i - 1], fast[i], slow[i]
+        if None in (f0, s0, f1, s1):
+            continue
+        if f0 <= s0 and f1 > s1:
+            return 1
+        if f0 >= s0 and f1 < s1:
+            return -1
+    return 0
+
+
+def mx_signal_tags(s, a: dict | None = None) -> list:
+    """Notable technical events on a daily series → [(emoji, text, weight)], strongest first."""
+    c, h, l, v = s.c, s.h, s.l, s.v
+    n = len(c)
+    if n < 22:
+        return []
+    a = a or md_analyze(s)
+    tags = []
+    rsi = a.get("rsi")
+    if rsi is not None:
+        if rsi <= 30:
+            tags.append(("🧊", f"oversold RSI {rsi:.0f}", 3))
+        elif rsi >= 70:
+            tags.append(("🔥", f"overbought RSI {rsi:.0f}", 3))
+    x = _mx_crossed(md_sma(c, 50), md_sma(c, 200), 5)
+    if x == 1:
+        tags.append(("✨", "golden cross", 4))
+    elif x == -1:
+        tags.append(("💀", "death cross", 4))
+    line, sig, _ = md_macd(c)
+    x = _mx_crossed(line, sig, 3)
+    if x == 1:
+        tags.append(("📈", "MACD bull cross", 2))
+    elif x == -1:
+        tags.append(("📉", "MACD bear cross", 2))
+    prior_hi, prior_lo = max(h[-21:-1]), min(l[-21:-1])
+    if c[-1] > prior_hi:
+        tags.append(("🚀", "20-day breakout", 3))
+    elif c[-1] < prior_lo:
+        tags.append(("🪂", "20-day breakdown", 3))
+    if n >= 200:
+        hi52, lo52 = max(h[-252:]), min(l[-252:])
+        if c[-1] >= hi52 * 0.995:
+            tags.append(("🏔️", "at 52-week high", 2))
+        elif c[-1] <= lo52 * 1.005:
+            tags.append(("🕳️", "near 52-week low", 2))
+    avg = sum(v[-21:-1]) / 20
+    if avg > 0 and v[-1] >= 2 * avg:
+        tags.append(("📢", f"volume {v[-1] / avg:.1f}× avg", 2))
+    tags.sort(key=lambda t: -t[2])
+    return tags
+
+
+def _mx_tag_matches(tags: list, analysis: dict, flt: str | None) -> bool:
+    if not flt:
+        return True
+    if flt == "bullish":
+        return analysis["score"] >= 15
+    if flt == "bearish":
+        return analysis["score"] <= -15
+    key = {"cross": "cross", "volume": "volume", "high": "52-week high", "low": "52-week low"}.get(flt, flt)
+    return any(key in t[1] for t in tags)
+
+
+# ───────────────────────── backtest engine (pure) ─────────────────────────
+def mx_strategy_states(strategy: str, s, p1: float | None = None, p2: float | None = None) -> tuple:
+    """→ (desired position per bar: True=long, False=flat, None=no opinion, human description)."""
+    c, h, l = s.c, s.h, s.l
+    n = len(c)
+    st = [None] * n
+    if strategy in ("sma", "ema"):
+        f = int(p1 or (20 if strategy == "sma" else 12))
+        sl = int(p2 or (50 if strategy == "sma" else 26))
+        if not 2 <= f < sl <= 250:
+            raise MarketError("Crossover lengths must satisfy 2 ≤ fast < slow ≤ 250, e.g. `sma 20 50`.")
+        fn = md_sma if strategy == "sma" else md_ema
+        F, S = fn(c, f), fn(c, sl)
+        for i in range(n):
+            if F[i] is not None and S[i] is not None:
+                st[i] = F[i] > S[i]
+        return st, f"{strategy.upper()} {f}/{sl} — long while the fast average is above the slow one"
+    if strategy == "rsi":
+        lo, hi = float(p1 or 30), float(p2 or 70)
+        if not 1 <= lo < hi <= 99:
+            raise MarketError("RSI levels must satisfy 1 ≤ buy < sell ≤ 99, e.g. `rsi 30 70`.")
+        R = md_rsi(c, 14)
+        for i, r in enumerate(R):
+            if r is not None:
+                st[i] = True if r < lo else False if r > hi else None
+        return st, f"RSI14 — buy under {lo:g}, sell over {hi:g}"
+    if strategy == "macd":
+        line, sig, _ = md_macd(c)
+        for i in range(n):
+            if line[i] is not None and sig[i] is not None:
+                st[i] = line[i] > sig[i]
+        return st, "MACD 12/26/9 — long while MACD is above its signal line"
+    if strategy == "bb":
+        mid, _, lo = md_bbands(c, 20, 2)
+        for i in range(n):
+            if mid[i] is not None:
+                st[i] = True if c[i] < lo[i] else False if c[i] >= mid[i] else None
+        return st, "Bollinger 20,2 — buy below the lower band, exit at the middle band"
+    if strategy == "breakout":
+        e, x = int(p1 or 20), int(p2 or 10)
+        if not (2 <= x <= 200 and 2 <= e <= 200):
+            raise MarketError("Breakout lookbacks must be 2–200 bars, e.g. `breakout 20 10`.")
+        for i in range(n):
+            if i >= e and c[i] > max(h[i - e:i]):
+                st[i] = True
+            elif i >= x and c[i] < min(l[i - x:i]):
+                st[i] = False
+        return st, f"Donchian — buy a {e}-bar high, exit on a {x}-bar low"
+    raise MarketError(f"Unknown strategy `{strategy}`. Use: {', '.join(MX_STRATEGIES)}")
+
+
+def mx_backtest(s, states: list, fee_pct: float = 0.1) -> dict:
+    """Long-only, all-in/all-out. A signal on bar i is filled at bar i+1's OPEN (no look-ahead).
+    `fee_pct` is charged on every fill. Returns equity curve (start = 1.0) + statistics."""
+    c, o, ts = s.c, s.o, s.ts
+    n = len(c)
+    if n < 3:
+        raise MarketError("Not enough bars to backtest.")
+    fee = fee_pct / 100
+    cash, units, pending, entry, bars_in = 1.0, 0.0, None, None, 0
+    eq, trades, marks = [], [], []
+    for i in range(n):
+        if pending and i > 0:
+            px = o[i] if o[i] > 0 else c[i - 1]
+            if pending == "buy" and units == 0:
+                entry = {"i": i, "px": px, "cash": cash}
+                units, cash = cash * (1 - fee) / px, 0.0
+                marks.append((i, "buy"))
+            elif pending == "sell" and units > 0:
+                cash, units = units * px * (1 - fee), 0.0
+                trades.append({"in": entry["i"], "out": i, "in_px": entry["px"], "out_px": px,
+                               "ret": (cash / entry["cash"] - 1) * 100})
+                marks.append((i, "sell"))
+                entry = None
+            pending = None
+        eq.append(cash + units * c[i])
+        if units > 0:
+            bars_in += 1
+        want = states[i] if i < len(states) else None
+        if want is True and units == 0:
+            pending = "buy"
+        elif want is False and units > 0:
+            pending = "sell"
+    open_trade = None
+    if units > 0 and entry:
+        open_trade = {"in": entry["i"], "in_px": entry["px"], "ret": (eq[-1] / entry["cash"] - 1) * 100}
+    years = max((ts[-1] - ts[0]) / (365.25 * 86400), 1e-9) if ts else 1e-9
+    rets = [eq[i] / eq[i - 1] - 1 for i in range(1, n) if eq[i - 1] > 0]
+    sharpe = None
+    if len(rets) > 2:
+        mu = sum(rets) / len(rets)
+        sd = math.sqrt(sum((r - mu) ** 2 for r in rets) / (len(rets) - 1))
+        ppy = (n - 1) / years
+        sharpe = mu / sd * math.sqrt(ppy) if sd > 0 else None
+    wins = [t["ret"] for t in trades if t["ret"] > 0]
+    losses = [t["ret"] for t in trades if t["ret"] <= 0]
+    return {
+        "equity": eq, "trades": trades, "open": open_trade, "marks": marks,
+        "total": (eq[-1] - 1) * 100, "bh": (c[-1] / c[0] - 1) * 100 if c[0] else 0.0,
+        "cagr": (eq[-1] ** (1 / years) - 1) * 100 if years >= 0.25 and eq[-1] > 0 else None,
+        "sharpe": sharpe, "mdd": md_max_drawdown(eq), "bh_mdd": md_max_drawdown(c),
+        "exposure": bars_in / n * 100, "n_trades": len(trades),
+        "win_rate": len(wins) / len(trades) * 100 if trades else None,
+        "avg": sum(t["ret"] for t in trades) / len(trades) if trades else None,
+        "best": max((t["ret"] for t in trades), default=None),
+        "worst": min((t["ret"] for t in trades), default=None),
+        "profit_factor": (sum(wins) / -sum(losses)) if losses and sum(losses) < 0 else None,
+        "years": years,
+    }
+
+
+# ───────────────────────── correlation (pure) ─────────────────────────
+def mx_aligned_returns(series: list) -> tuple:
+    """Daily log returns on the calendar days every series traded → (days, [returns per series])."""
+    maps = []
+    for s in series:
+        m = {}
+        for t, v in zip(s.ts, s.c):
+            if v > 0:
+                m[datetime.fromtimestamp(t, timezone.utc).date()] = v
+        maps.append(m)
+    days = sorted(set.intersection(*(set(m) for m in maps))) if maps else []
+    out = []
+    for m in maps:
+        out.append([math.log(m[days[i]] / m[days[i - 1]]) for i in range(1, len(days))])
+    return days, out
+
+
+def mx_pearson(a: list, b: list):
+    n = min(len(a), len(b))
+    if n < 3:
+        return None
+    a, b = a[-n:], b[-n:]
+    ma, mb = sum(a) / n, sum(b) / n
+    cov = sum((x - ma) * (y - mb) for x, y in zip(a, b))
+    va = sum((x - ma) ** 2 for x in a)
+    vb = sum((y - mb) ** 2 for y in b)
+    if va <= 0 or vb <= 0:
+        return None
+    return max(-1.0, min(1.0, cov / math.sqrt(va * vb)))
+
+
+def mx_corr_matrix(series: list) -> tuple:
+    days, rets = mx_aligned_returns(series)
+    k = len(series)
+    mat = [[1.0 if i == j else mx_pearson(rets[i], rets[j]) for j in range(k)] for i in range(k)]
+    return mat, max(0, len(days) - 1)
+
+
+# ───────────────────────── paper statistics (pure) ─────────────────────────
+def mx_paper_stats(pf: dict) -> dict:
+    trades = pf.get("trades") or []
+    sells = [t for t in trades if t.get("side") == "SELL" and t.get("pnl") is not None]
+    wins = [t for t in sells if t["pnl"] > 0]
+    losses = [t for t in sells if t["pnl"] <= 0]
+    gross_w = sum(t["pnl"] for t in wins)
+    gross_l = -sum(t["pnl"] for t in losses)
+    counts: dict = {}
+    for t in trades:
+        counts[t["sym"]] = counts.get(t["sym"], 0) + 1
+    fav = max(counts.items(), key=lambda kv: kv[1]) if counts else None
+    return {
+        "n": len(trades), "buys": sum(1 for t in trades if t.get("side") == "BUY"),
+        "sells": sum(1 for t in trades if t.get("side") == "SELL"), "scored": len(sells),
+        "win_rate": len(wins) / len(sells) * 100 if sells else None,
+        "avg_win": gross_w / len(wins) if wins else None,
+        "avg_loss": -gross_l / len(losses) if losses else None,
+        "profit_factor": gross_w / gross_l if gross_l > 0 else (math.inf if gross_w > 0 else None),
+        "best": max(sells, key=lambda t: t["pnl"]) if sells else None,
+        "worst": min(sells, key=lambda t: t["pnl"]) if sells else None,
+        "fav": fav, "auto": sum(1 for t in trades if t.get("via")),
+        "realized": pf.get("realized", 0.0),
+    }
+
+
+# ───────────────────────── pending orders (pure) ─────────────────────────
+def mx_order_hit(order: dict, price: float) -> bool:
+    """limit BUY fills at/below trigger · limit SELL + take-profit at/above · stop-loss at/below."""
+    t = order["trigger"]
+    if order["type"] == "stop":
+        return price <= t
+    if order["type"] == "target":
+        return price >= t
+    return price <= t if order["side"] == "BUY" else price >= t
+
+
+def mx_order_desc(o: dict) -> str:
+    kind, val = o["amt"]
+    amt = f"${val:,.2f}" if kind == "usd" else f"{val:g}%" if kind == "pct" else f"{val:g}"
+    if kind == "pct" and val >= 100 and o["side"] == "SELL":
+        amt = "all"
+    what = {"limit": "limit", "stop": "stop-loss", "target": "take-profit"}[o["type"]]
+    cmp_ = "≤" if (o["type"] == "stop" or (o["type"] == "limit" and o["side"] == "BUY")) else "≥"
+    return f"`#{o['id']}` **{o['side']} {amt} {o['label']}** · {what} when price {cmp_} `{md_fmt_price(o['trigger'])}`"
+
+
+# ───────────────────────── renderers (Pillow, worker thread) ─────────────────────────
+def mx_render_backtest(s, bt: dict, rng_key: str, title: str) -> bytes:
+    S = 2
+    W, H = 1280 * S, 820 * S
+    img = _md_bg(W, H)
+    d = ImageDraw.Draw(img)
+    L, R = 40 * S, W - 120 * S
+    P_TOP, P_BOT = 150 * S, 440 * S
+    E_TOP, E_BOT = 500 * S, 760 * S
+    c, n = s.c, len(s.c)
+    good = bt["total"] >= bt["bh"]
+    d.text((L, 24 * S), f"{s.display} · {title}"[:60], font=_md_font("bold", 38 * S), fill=_MD_TXT)
+    sub = (f"Strategy {bt['total']:+.1f}%   vs   Buy & hold {bt['bh']:+.1f}%   ·   "
+           f"{bt['n_trades']} trades{' + 1 open' if bt['open'] else ''}   ·   {MD_RANGES[rng_key][3]}")
+    d.text((L, 78 * S), sub, font=_md_font("regular", 21 * S), fill=_MD_UP if good else _MD_DN)
+
+    def X(i):
+        return L + (i + 0.5) * (R - L) / n
+
+    # price pane
+    lo_v, hi_v = min(c), max(c)
+    pad = (hi_v - lo_v) * 0.06 or abs(hi_v) * 0.01 or 1
+    lo_v, hi_v = lo_v - pad, hi_v + pad
+
+    def Y(v):
+        return P_BOT - (v - lo_v) / (hi_v - lo_v) * (P_BOT - P_TOP)
+
+    for t in _md_nice_ticks(lo_v, hi_v, 4):
+        d.line([(L, Y(t)), (R, Y(t))], fill=_MD_GRID, width=S)
+        d.text((R + 12 * S, Y(t) - 11 * S), md_fmt_price(t), font=_md_font("regular", 16 * S), fill=_MD_DIM)
+    # shade in-market spans
+    spans, start = [], None
+    for i, kind in bt["marks"]:
+        if kind == "buy":
+            start = i
+        elif start is not None:
+            spans.append((start, i))
+            start = None
+    if start is not None:
+        spans.append((start, n - 1))
+    for a_, b_ in spans:
+        d.rectangle([X(a_), P_TOP, X(b_), P_BOT], fill=(26, 44, 46))
+    d.line([(X(i), Y(v)) for i, v in enumerate(c)], fill=_MD_CYAN, width=2 * S, joint="curve")
+    for i, kind in bt["marks"]:
+        x, y = X(i), Y(s.o[i] if s.o[i] > 0 else c[i])
+        r = 7 * S
+        if kind == "buy":
+            d.polygon([(x, y - r), (x - r, y + r), (x + r, y + r)], fill=_MD_UP)
+        else:
+            d.polygon([(x, y + r), (x - r, y - r), (x + r, y - r)], fill=_MD_DN)
+    d.text((L, P_TOP - 28 * S), "Price · ▲ buy  ▼ sell  · shaded = in the market", font=_md_font("regular", 16 * S), fill=_MD_DIM)
+
+    # equity pane (% return)
+    strat = [(v - 1) * 100 for v in bt["equity"]]
+    bh = [(v / c[0] - 1) * 100 if c[0] else 0 for v in c]
+    lo_e, hi_e = min(min(strat), min(bh)), max(max(strat), max(bh))
+    pad = (hi_e - lo_e) * 0.08 or 1
+    lo_e, hi_e = lo_e - pad, hi_e + pad
+
+    def YE(v):
+        return E_BOT - (v - lo_e) / (hi_e - lo_e) * (E_BOT - E_TOP)
+
+    for t in _md_nice_ticks(lo_e, hi_e, 4):
+        zero = abs(t) < 1e-9
+        d.line([(L, YE(t)), (R, YE(t))], fill=(90, 96, 130) if zero else _MD_GRID, width=(2 if zero else 1) * S)
+        d.text((R + 12 * S, YE(t) - 11 * S), f"{t:+.0f}%", font=_md_font("regular", 16 * S), fill=_MD_DIM)
+    d.line([(X(i), YE(v)) for i, v in enumerate(bh)], fill=_MD_DIM, width=2 * S, joint="curve")
+    d.line([(X(i), YE(v)) for i, v in enumerate(strat)], fill=_MD_GOLD, width=3 * S, joint="curve")
+    lx = L
+    for lab, col in (("Strategy", _MD_GOLD), ("Buy & hold", _MD_DIM)):
+        d.rounded_rectangle([lx, E_TOP - 26 * S, lx + 14 * S, E_TOP - 14 * S], radius=3 * S, fill=col)
+        d.text((lx + 20 * S, E_TOP - 30 * S), lab, font=_md_font("regular", 16 * S), fill=_MD_DIM)
+        lx += 20 * S + d.textlength(lab, font=_md_font("regular", 16 * S)) + 22 * S
+    try:
+        tz = ZoneInfo(s.tz)
+    except Exception:
+        tz = timezone.utc
+    for j in range(5):
+        i = int(j * (n - 1) / 4)
+        lab = datetime.fromtimestamp(s.ts[i], tz).strftime(_md_time_fmt(rng_key))
+        tw = d.textlength(lab, font=_md_font("regular", 15 * S))
+        d.text((min(max(L, X(i) - tw / 2), R - tw), E_BOT + 6 * S), lab, font=_md_font("regular", 15 * S), fill=_MD_DIM)
+    d.text((L, H - 30 * S), "Hypothetical backtest · fills at next bar's open · past performance ≠ future results",
+           font=_md_font("regular", 14 * S), fill=_MD_DIM)
+    return img_bytes(img.resize((W // S, H // S), Image.LANCZOS)).getvalue()
+
+
+def mx_render_corr(labels: list, mat: list, subtitle: str) -> bytes:
+    S = 2
+    k = len(labels)
+    CELL = 112 * S
+    LEFT = 170 * S
+    TOP = 170 * S
+    W = LEFT + k * CELL + 40 * S
+    H = TOP + k * CELL + 70 * S
+    W = max(W, 720 * S)
+    img = _md_bg(W, H)
+    d = ImageDraw.Draw(img)
+    d.text((40 * S, 26 * S), "Correlation matrix", font=_md_font("bold", 36 * S), fill=_MD_TXT)
+    d.text((40 * S, 74 * S), subtitle, font=_md_font("regular", 19 * S), fill=_MD_DIM)
+    neg, pos, base = (255, 92, 172), _MD_CYAN, (40, 43, 60)
+    f_lab, f_val = _md_font("bold", 20 * S), _md_font("bold", 24 * S)
+    for j, lab in enumerate(labels):
+        tw = d.textlength(lab[:9], font=f_lab)
+        d.text((LEFT + j * CELL + (CELL - tw) / 2, TOP - 36 * S), lab[:9], font=f_lab, fill=_MD_TXT)
+    for i, lab in enumerate(labels):
+        d.text((40 * S, TOP + i * CELL + CELL / 2 - 12 * S), lab[:9], font=f_lab, fill=_MD_TXT)
+        for j in range(k):
+            v = mat[i][j]
+            x0, y0 = LEFT + j * CELL, TOP + i * CELL
+            if v is None:
+                fill, txt = base, "n/a"
+            else:
+                tgt = pos if v >= 0 else neg
+                a = 0.15 + 0.8 * abs(v)
+                fill = tuple(int(base[q] + (tgt[q] - base[q]) * a) for q in range(3))
+                txt = f"{v:+.2f}"
+            d.rounded_rectangle([x0 + 4 * S, y0 + 4 * S, x0 + CELL - 4 * S, y0 + CELL - 4 * S], radius=12 * S, fill=fill)
+            tw = d.textlength(txt, font=f_val)
+            d.text((x0 + (CELL - tw) / 2, y0 + CELL / 2 - 14 * S), txt, font=f_val, fill=_MD_TXT)
+    d.text((40 * S, H - 40 * S), "+1 move together · 0 unrelated · −1 move opposite · daily log returns",
+           font=_md_font("regular", 15 * S), fill=_MD_DIM)
+    return img_bytes(img.resize((W // S, H // S), Image.LANCZOS)).getvalue()
+
+
+# ───────────────────────── data helpers ─────────────────────────
+async def mx_sector_perf() -> list:
+    """S&P sector ETFs (+ SPY) → [{name, sym, price, d1, w1, m1}]."""
+    pairs = _MX_SECTORS + [("S&P 500", "SPY")]
+    res = await md_many([s for _, s in pairs], lambda x: md_series(x, "3mo"))
+    rows = []
+    for name, sym in pairs:
+        r = res[sym]
+        if isinstance(r, BaseException) or len(r.c) < 2:
+            rows.append({"name": name, "sym": sym, "price": None, "d1": None, "w1": None, "m1": None})
+            continue
+        rows.append({"name": name, "sym": sym, "price": r.price, "d1": mx_period_pct(r.c, 1),
+                     "w1": mx_period_pct(r.c, 5), "m1": mx_period_pct(r.c, 21)})
+    if all(r["price"] is None for r in rows):
+        raise MarketError("Sector data is unavailable right now.")
+    return rows
+
+
+async def _mx_notify(uid: int, cid: int | None, embed: discord.Embed):
+    """DM a user; fall back to pinging them in the channel the request came from."""
+    try:
+        user = bot.get_user(uid) or await bot.fetch_user(uid)
+        await send_v2(user, embed)
+        return
+    except (discord.Forbidden, discord.HTTPException, discord.NotFound):
+        pass
+    ch = bot.get_channel(cid or 0)
+    if ch is not None:
+        try:
+            embed.description = f"<@{uid}> (your DMs are closed)\n" + (embed.description or "")
+            await send_v2(ch, embed, allowed_mentions=discord.AllowedMentions(users=True, everyone=False, roles=False))
+        except (discord.Forbidden, discord.HTTPException):
+            pass
+
+
+def _mx_fmt_opt(v, fmt="{:+.1f}%"):
+    return "—" if v is None else ("∞" if v == math.inf else fmt.format(v))
+
+
+# ═════════════════════════ 🧪 backtest ═════════════════════════
+@_md_cmd("backtest", aliases=["bt", "strategy"], cooldown=(1, 12.0))
+async def cmd_mx_backtest(ctx, symbol: str, *args: str):
+    """,backtest <symbol> [sma|ema|rsi|macd|bb|breakout] [p1 p2] [range] — strategy vs buy & hold"""
+    strategy, nums, rk = "sma", [], "1y"
+    for a in args:
+        al = a.lower()
+        if al in MX_STRATEGIES or al in _MX_STRAT_ALIASES:
+            strategy = _MX_STRAT_ALIASES.get(al, al)
+            continue
+        try:
+            nums.append(float(al))
+            continue
+        except ValueError:
+            pass
+        rk = md_parse_range(al)
+    if rk in ("1d", "5d", "1mo"):
+        raise MarketError("Backtests need at least `3mo` of data — try `1y`, `2y`, `5y` or `max`.")
+    p1 = nums[0] if nums else None
+    p2 = nums[1] if len(nums) > 1 else None
+    async with ctx.typing():
+        s = await md_series(symbol, rk)
+        if len(s.c) < 40:
+            raise MarketError(f"Only {len(s.c)} bars for {s.display} in that range — pick a longer one.")
+        states, desc = mx_strategy_states(strategy, s, p1, p2)
+        bt = mx_backtest(s, states)
+        png = await asyncio.to_thread(mx_render_backtest, s, bt, rk, MX_STRATEGIES[strategy])
+    edge = bt["total"] - bt["bh"]
+    verdict = ("🏆 beat buy & hold" if edge > 0 else "🐢 lagged buy & hold") + f" by **{abs(edge):.1f} pts**"
+    if bt["n_trades"] == 0 and not bt["open"]:
+        verdict = "😴 the strategy never triggered in this range"
+    ot = bt["open"]
+    fields = [
+        ("Return", f"Strategy **{bt['total']:+.1f}%**\nBuy & hold {bt['bh']:+.1f}%", True),
+        ("Risk", f"Max DD **{bt['mdd']:.1f}%** (B&H {bt['bh_mdd']:.1f}%)\nSharpe {_mx_fmt_opt(bt['sharpe'], '{:.2f}')}", True),
+        ("Activity", f"{bt['n_trades']} closed trades · in market {bt['exposure']:.0f}%"
+                     + (f"\nOpen trade {ot['ret']:+.1f}%" if ot else ""), True),
+        ("Trades", f"Win rate {_mx_fmt_opt(bt['win_rate'], '{:.0f}%')} · avg {_mx_fmt_opt(bt['avg'])}\n"
+                   f"Best {_mx_fmt_opt(bt['best'])} · worst {_mx_fmt_opt(bt['worst'])} · "
+                   f"PF {_mx_fmt_opt(bt['profit_factor'], '{:.2f}')}", True),
+        ("CAGR", _mx_fmt_opt(bt["cagr"]), True),
+    ]
+    e = _md_embed(f"🧪 Backtest · {s.display} · {MX_STRATEGIES[strategy]}", f"{desc}\n{verdict}",
+                  C_GREEN if edge > 0 else C_GOLD, fields, image="attachment://md_chart.png",
+                  footer=f"{MD_RANGES[rk][3]} · {len(s.c)} bars · 0.1% fee per fill · hypothetical · {MD_DISCLAIMER}")
+    await send_v2(ctx, e, file=_md_file(png))
+
+
+# ═════════════════════════ 🔎 screener ═════════════════════════
+@_md_cmd("screener", aliases=["scan", "screen", "signals"], cooldown=(1, 20.0))
+async def cmd_mx_screener(ctx, *args: str):
+    """,screener [watchlist|server|megacaps|crypto|etfs|symbols…] [oversold|breakout|cross|bullish|…]"""
+    args = [a for a in args if a]
+    flt = None
+    if args and args[-1].lower() in _MX_FILTERS:
+        flt = args.pop().lower()
+    label = "your watchlist"
+    if not args:
+        syms = list(_md_user(ctx.author.id)["watch"])
+        if not syms:
+            syms, label = list(_MX_UNIVERSES["megacaps"]), "mega-caps"
+    else:
+        key = _MX_UNIVERSE_ALIASES.get(args[0].lower(), args[0].lower())
+        if key == "watchlist":
+            syms = list(_md_user(ctx.author.id)["watch"])
+            if not syms:
+                raise MarketError(f"Your watchlist is empty — `{ctx.clean_prefix}watchlist add AAPL BTC`.")
+        elif key == "server":
+            if not ctx.guild:
+                raise MarketError("`server` only works inside a server.")
+            syms, label = list(_md_daily_cfg(ctx.guild.id)["symbols"]), "the server's daily list"
+        elif key in _MX_UNIVERSES:
+            syms, label = list(_MX_UNIVERSES[key]), key
+        else:
+            syms, label = list(dict.fromkeys(args)), "your symbols"
+    syms = syms[:20]
+    async with ctx.typing():
+        res = await md_many(syms, lambda x: md_series(x, "1y"))
+    rows, bad = [], []
+    for sym in syms:
+        s = res[sym]
+        if isinstance(s, BaseException) or len(s.c) < 60:
+            bad.append(sym.replace("-USD", ""))
+            continue
+        if len(s.c) >= 2:
+            s.prev_close = s.c[-2]
+        a = md_analyze(s)
+        tags = mx_signal_tags(s, a)
+        if _mx_tag_matches(tags, a, flt):
+            rows.append((a["score"], s, a, tags))
+    rows.sort(key=lambda r: r[0], reverse=True)
+    lines = []
+    for sc, s, a, tags in rows:
+        tag_txt = " · ".join(f"{em} {tx}" for em, tx, _ in tags[:3])
+        lines.append(f"{md_score_emoji(sc)} **{s.display}** `{md_fmt_price(s.price)}` {md_fmt_pct(s.pct)} · "
+                     f"`{sc:+.0f}`" + (f" · {tag_txt}" if tag_txt else ""))
+    if not lines:
+        lines = [f"Nothing matched `{flt}` right now." if flt else "No usable data."]
+    all_tags = [t[1] for r in rows for t in r[3]]
+    summary = (f"**{sum(1 for r in rows if r[0] >= 15)}** bullish · **{sum(1 for r in rows if r[0] <= -15)}** bearish · "
+               f"**{sum('oversold' in t for t in all_tags)}** oversold · **{sum('overbought' in t for t in all_tags)}** overbought · "
+               f"**{sum('breakout' in t for t in all_tags)}** breakouts")
+    desc = summary + "\n\n" + "\n".join(lines)
+    if bad:
+        desc += f"\n-# skipped (no data): {', '.join(bad[:10])}"
+    await send_v2(ctx, _md_embed(f"🔎 Screener · {label}" + (f" · {flt}" if flt else ""), desc, C_CYAN,
+                                 footer=f"Score = composite of trend, momentum & band signals (−100…+100) · "
+                                        f"{ctx.clean_prefix}technicals <sym> for detail · {MD_DISCLAIMER}"))
+
+
+# ═════════════════════════ 🗺️ sectors ═════════════════════════
+@_md_cmd("sectors", aliases=["sector", "sectormap"], cooldown=(1, 12.0))
+async def cmd_mx_sectors(ctx, period: str = "1d"):
+    """,sectors [1d|1w|1m] — S&P 500 sector heat map"""
+    key = {"1d": "d1", "day": "d1", "today": "d1", "1w": "w1", "5d": "w1", "week": "w1",
+           "1m": "m1", "1mo": "m1", "month": "m1"}.get(period.lower())
+    if key is None:
+        raise MarketError("Period must be `1d`, `1w` or `1m`.")
+    label = {"d1": "1 day", "w1": "1 week", "m1": "1 month"}[key]
+    async with ctx.typing():
+        rows = await mx_sector_perf()
+        ranked = sorted(rows, key=lambda r: (r[key] is None, -(r[key] or 0)))
+        tiles = [(f"{r['name']}", f"{r['sym']} {md_fmt_price(r['price'])}" if r["price"] else r["sym"], r[key])
+                 for r in ranked]
+        png = await asyncio.to_thread(md_render_heat, tiles, f"Sector heat map · {label}",
+                                      datetime.now(timezone.utc).strftime("%a %d %b %Y · %H:%M UTC") + " · SPDR sector ETFs")
+    spy = next((r for r in rows if r["sym"] == "SPY"), None)
+    lines = []
+    for r in ranked:
+        if r["sym"] == "SPY":
+            continue
+        rel = ""
+        if spy and spy[key] is not None and r[key] is not None:
+            rel = f" · vs S&P {r[key] - spy[key]:+.1f}"
+        lines.append(f"{md_arrow(r[key])} **{r['name']}** `{r['sym']}` "
+                     f"1D {_mx_fmt_opt(r['d1'])} · 1W {_mx_fmt_opt(r['w1'])} · 1M {_mx_fmt_opt(r['m1'])}{rel}")
+    ok = [r for r in rows if r["sym"] != "SPY" and r[key] is not None]
+    breadth = sum(1 for r in ok if r[key] > 0)
+    head = f"**{breadth}/{len(ok)}** sectors green over {label}"
+    if spy and spy[key] is not None:
+        head += f" · S&P 500 {spy[key]:+.2f}%"
+    await send_v2(ctx, _md_embed(f"🗺️ Sectors · {label}", head + "\n\n" + "\n".join(lines),
+                                 C_GREEN if breadth * 2 >= len(ok) else C_DARKRED, image="attachment://md_heat.png"),
+                  file=_md_file(png, "md_heat.png"))
+
+
+# ═════════════════════════ 🧬 correlation ═════════════════════════
+@_md_cmd("correlation", aliases=["corr", "correl"], cooldown=(1, 12.0))
+async def cmd_mx_corr(ctx, *args: str):
+    """,correlation <sym> <sym> [more… up to 8] [range] — how closely assets move together"""
+    args = list(args)
+    rk = "6mo"
+    if args:
+        try:
+            rk = md_parse_range(args[-1])
+            args = args[:-1]
+        except MarketError:
+            pass
+    if rk in ("1d", "5d", "1mo"):
+        rk = "3mo"
+    syms = list(dict.fromkeys(a for a in args if a))[:8]
+    if len(syms) < 2:
+        raise MarketError("Give me 2–8 symbols, e.g. `correlation BTC ETH SPX GOLD 1y`.")
+    async with ctx.typing():
+        res = await md_many(syms, lambda x: md_series(x, rk))
+        ok = [r for r in res.values() if not isinstance(r, BaseException) and len(r.c) > 10]
+        bad = [k for k, r in res.items() if isinstance(r, BaseException)]
+        if len(ok) < 2:
+            raise MarketError("Couldn't load enough of those symbols.")
+        mat, n_obs = mx_corr_matrix(ok)
+        if n_obs < 10:
+            raise MarketError("Those markets barely trade on the same days in this range — try a longer one.")
+        labels = [s.display for s in ok]
+        png = await asyncio.to_thread(mx_render_corr, labels, mat,
+                                      f"{MD_RANGES[rk][3]} · {n_obs} shared trading days")
+    pairs = [(mat[i][j], labels[i], labels[j]) for i in range(len(ok)) for j in range(i + 1, len(ok)) if mat[i][j] is not None]
+    pairs.sort(reverse=True)
+    lines = []
+    if pairs:
+        hi, lo = pairs[0], pairs[-1]
+        lines.append(f"🔗 Most linked: **{hi[1]} ↔ {hi[2]}** `{hi[0]:+.2f}`")
+        if len(pairs) > 1:
+            lines.append(f"🧩 Best diversifier: **{lo[1]} ↔ {lo[2]}** `{lo[0]:+.2f}`")
+    if bad:
+        lines.append(f"-# skipped: {', '.join(bad)}")
+    await send_v2(ctx, _md_embed(f"🧬 Correlation · {MD_RANGES[rk][3]}", "\n".join(lines), C_PURPLE,
+                                 image="attachment://md_corr.png"), file=_md_file(png, "md_corr.png"))
+
+
+# ═════════════════════════ 📑 pending paper orders ═════════════════════════
+def _mx_my_orders(uid: int) -> list:
+    return [o for o in _MD["orders"] if o["uid"] == uid]
+
+
+async def _mx_place_order(ctx, side: str, otype: str, symbol: str, amount: str, trigger_raw: str):
+    kind, val = md_parse_amount(amount)
+    trigger = _md_num(trigger_raw.lstrip("@"), "trigger price")
+    if trigger <= 0:
+        raise MarketError("Trigger price must be positive.")
+    if len(_mx_my_orders(ctx.author.id)) >= MD_MAX_ORDERS:
+        raise MarketError(f"You already have {MD_MAX_ORDERS} pending orders — cancel one with `pcancel <id>`.")
+    async with ctx.typing():
+        s = await md_series(symbol, "1d")
+    if side == "SELL":
+        pf = _md_pf(ctx.author.id)
+        key = next((c for c in [s.symbol, symbol.upper()] + md_candidates(symbol) if c in pf["pos"]), None)
+        if key is None:
+            raise MarketError(f"You don't hold **{s.display}** — sell orders need an open position.")
+        sym = key
+    else:
+        sym = s.symbol
+    order = {"id": 0, "uid": ctx.author.id, "cid": ctx.channel.id, "gid": ctx.guild.id if ctx.guild else None,
+             "sym": sym, "label": s.display, "side": side, "type": otype, "trigger": trigger,
+             "amt": [kind, val], "created": time.time()}
+    if mx_order_hit(order, s.price):
+        hint = "pbuy" if side == "BUY" else "psell"
+        raise MarketError(f"{s.display} is at `{md_fmt_price(s.price)}` — that order would fill instantly. "
+                          f"Use `{ctx.clean_prefix}{hint}` for a market order.")
+    _MD["seq"] = int(_MD.get("seq", 0)) + 1
+    order["id"] = _MD["seq"]
+    _MD["orders"].append(order)
+    _md_mark()
+    _md_flush()
+    dist = (trigger / s.price - 1) * 100 if s.price else 0
+    await send_v2(ctx, _md_embed("📑 Order placed", f"{mx_order_desc(order)}\nNow `{md_fmt_price(s.price)} {s.currency}` "
+                                                    f"({dist:+.2f}% away)", C_GREEN,
+                                 footer="Checked every ~2 min · fills at market when triggered · expires in 30 days · "
+                                        "virtual money"))
+
+
+@_md_cmd("plimit", aliases=["paperlimit", "limitorder"], cooldown=(1, 4.0))
+async def cmd_mx_plimit(ctx, side: str, symbol: str, amount: str, *price: str):
+    """,plimit <buy|sell> <symbol> <qty|$amt|%> <price> — paper limit order"""
+    side_u = {"buy": "BUY", "b": "BUY", "long": "BUY", "sell": "SELL", "s": "SELL"}.get(side.lower())
+    if side_u is None:
+        raise MarketError("Usage: `plimit buy AAPL $5000 180` or `plimit sell BTC all 120000`.")
+    price = [p for p in price if p != "@"]
+    if not price:
+        raise MarketError("Add the limit price, e.g. `plimit buy AAPL $5000 180`.")
+    await _mx_place_order(ctx, side_u, "limit", symbol, amount, price[0])
+
+
+@_md_cmd("pstop", aliases=["stoploss", "paperstop"], cooldown=(1, 4.0))
+async def cmd_mx_pstop(ctx, symbol: str, price: str, amount: str = "all"):
+    """,pstop <symbol> <price> [qty|$amt|%|all] — paper stop-loss on a position you hold"""
+    await _mx_place_order(ctx, "SELL", "stop", symbol, amount, price)
+
+
+@_md_cmd("ptarget", aliases=["ptp", "takeprofit"], cooldown=(1, 4.0))
+async def cmd_mx_ptarget(ctx, symbol: str, price: str, amount: str = "all"):
+    """,ptarget <symbol> <price> [qty|$amt|%|all] — paper take-profit on a position you hold"""
+    await _mx_place_order(ctx, "SELL", "target", symbol, amount, price)
+
+
+@_md_cmd("porders", aliases=["paperorders", "orders"], cooldown=(1, 4.0))
+async def cmd_mx_porders(ctx, member: discord.Member = None):
+    """,porders [@user] — pending paper orders"""
+    target = member or ctx.author
+    mine = sorted(_mx_my_orders(target.id), key=lambda o: o["id"])
+    lines = [f"{mx_order_desc(o)} · <t:{int(o['created'])}:R>" for o in mine]
+    await send_v2(ctx, _md_embed(f"📑 {target.display_name}'s orders · {len(mine)}/{MD_MAX_ORDERS}",
+                                 "\n".join(lines) or f"None — `{ctx.clean_prefix}plimit buy AAPL $5000 180` · "
+                                                     f"`{ctx.clean_prefix}pstop BTC 60000`",
+                                 C_BLURPLE, footer=None))
+
+
+@_md_cmd("pcancel", aliases=["cancelorder"], cooldown=(1, 3.0))
+async def cmd_mx_pcancel(ctx, which: str):
+    """,pcancel <id|all> — cancel pending paper orders"""
+    before = len(_MD["orders"])
+    if which.lower() == "all":
+        _MD["orders"] = [o for o in _MD["orders"] if o["uid"] != ctx.author.id]
+    else:
+        try:
+            oid = int(which.lstrip("#"))
+        except ValueError:
+            raise MarketError("Usage: `pcancel <id>` or `pcancel all`.")
+        _MD["orders"] = [o for o in _MD["orders"] if not (o["id"] == oid and o["uid"] == ctx.author.id)]
+    n = before - len(_MD["orders"])
+    _md_mark()
+    await send_v2(ctx, _md_embed("📑 Orders", f"🗑️ Cancelled **{n}** order(s)." if n else "No matching order of yours.",
+                                 C_GREEN if n else C_ORANGE, footer=None))
+
+
+async def _mx_fill_order(o: dict, s) -> discord.Embed | None:
+    """Executes one triggered order. Returns the notification embed (or None to stay silent)."""
+    async with _md_lock(o["uid"]):
+        if o not in _MD["orders"]:                         # cancelled while we were waiting for the lock
+            return None
+        _MD["orders"].remove(o)
+        _md_mark()
+        pf = _md_pf(o["uid"])
+        kind, val = o["amt"]
+        try:
+            px = s.price * await md_to_usd(s.currency)
+            if o["side"] == "BUY":
+                fill = md_exec_buy(pf, o["sym"], md_buy_qty(kind, val, px, pf["cash"]), px, via=o["type"])
+                body = (f"**BUY {fill['qty']:g} {o['label']}** @ `{md_fmt_price(px)}` USD = **{md_money(fill['cost'])}**\n"
+                        f"Cash left {md_money(pf['cash'])}")
+                color, extra = C_GREEN, ""
+            else:
+                pos = pf["pos"].get(o["sym"])
+                if not pos:
+                    raise MarketError("the position was already closed")
+                fill = md_exec_sell(pf, o["sym"], md_sell_qty(kind, val, px, pos["qty"]), px, via=o["type"])
+                body = (f"**SELL {fill['qty']:g} {o['label']}** @ `{md_fmt_price(px)}` USD = **{md_money(fill['proceeds'])}**\n"
+                        f"Realised P&L **{md_money(fill['pnl'])}** · cash {md_money(pf['cash'])}")
+                color, extra = (C_GREEN if fill["pnl"] >= 0 else C_DARKRED), ""
+                if fill["pos"] is None:                    # position closed → its other exit orders are void (OCO)
+                    siblings = [x for x in _MD["orders"] if x["uid"] == o["uid"] and x["sym"] == o["sym"] and x["side"] == "SELL"]
+                    if siblings:
+                        _MD["orders"] = [x for x in _MD["orders"] if x not in siblings]
+                        extra = f"\n-# position closed → cancelled linked order(s) {', '.join('#' + str(x['id']) for x in siblings)}"
+        except MarketError as exc:
+            _md_flush()
+            return _md_embed("📑 Order cancelled", f"{mx_order_desc(o)}\nCouldn't fill: {exc}", C_ORANGE,
+                             footer="Virtual money · " + MD_DISCLAIMER)
+        _md_flush()
+    title = {"limit": "📑 Limit order filled", "stop": "🛑 Stop-loss triggered", "target": "🎯 Take-profit hit"}[o["type"]]
+    return _md_embed(title, f"`#{o['id']}` · trigger `{md_fmt_price(o['trigger'])}`\n{body}{extra}", color,
+                     footer="Virtual money · " + MD_DISCLAIMER)
+
+
+@tasks.loop(seconds=120)
+async def _mx_order_loop():
+    orders = _MD["orders"]
+    if not orders:
+        return
+    now = time.time()
+    expired = [o for o in orders if now - o.get("created", now) > MD_ORDER_TTL]
+    if expired:
+        _MD["orders"] = [o for o in orders if o not in expired]
+        _md_mark()
+        for o in expired:
+            await _mx_notify(o["uid"], o.get("cid"), _md_embed("📑 Order expired", mx_order_desc(o), C_GOLD, footer=None))
+    by_sym: dict = {}
+    for o in _MD["orders"]:
+        by_sym.setdefault(o["sym"], []).append(o)
+    syms = list(by_sym)[:60]
+    res = await md_many(syms, lambda x: md_series(x, "1d"))
+    for sym in syms:
+        s = res[sym]
+        if isinstance(s, BaseException):
+            continue
+        # stops first, so a gap through both a stop and a target exits at the protective level's priority
+        for o in sorted(by_sym[sym], key=lambda x: (x["type"] != "stop", x["id"])):
+            if not mx_order_hit(o, s.price):
+                continue
+            e = await _mx_fill_order(o, s)
+            if e is not None:
+                await _mx_notify(o["uid"], o.get("cid"), e)
+                await asyncio.sleep(0.5)
+
+
+# ═════════════════════════ 📊 paper stats ═════════════════════════
+@_md_cmd("pstats", aliases=["paperstats", "tradestats"], cooldown=(1, 5.0))
+async def cmd_mx_pstats(ctx, member: discord.Member = None):
+    """,pstats [@user] — paper-trading performance: win rate, profit factor, best/worst trades"""
+    target = member or ctx.author
+    pf = _md_pf(target.id)
+    st = mx_paper_stats(pf)
+    if not st["n"]:
+        raise MarketError(f"{'You have' if target == ctx.author else target.display_name + ' has'} no paper trades yet.")
+
+    def tr(t):
+        return f"{t['sym'].replace('-USD', '')} {md_money(t['pnl'])} (<t:{int(t['t'])}:d>)" if t else "—"
+
+    fields = [
+        ("Trades", f"{st['n']} total · {st['buys']} buys · {st['sells']} sells"
+                   + (f"\n{st['auto']} filled by orders" if st["auto"] else ""), True),
+        ("Win rate", f"**{_mx_fmt_opt(st['win_rate'], '{:.0f}%')}** of {st['scored']} scored sells", True),
+        ("Profit factor", _mx_fmt_opt(st["profit_factor"], "{:.2f}"), True),
+        ("Avg win / loss", f"{md_money(st['avg_win']) if st['avg_win'] is not None else '—'} / "
+                           f"{md_money(st['avg_loss']) if st['avg_loss'] is not None else '—'}", True),
+        ("Realised P&L", md_money(st["realized"]), True),
+        ("Favourite", f"{st['fav'][0].replace('-USD', '')} ({st['fav'][1]} trades)" if st["fav"] else "—", True),
+        ("Best trade", tr(st["best"]), True), ("Worst trade", tr(st["worst"]), True),
+    ]
+    await send_v2(ctx, _md_embed(f"📊 {target.display_name}'s trading stats",
+                                 f"Account opened <t:{int(pf.get('created', time.time()))}:R> · "
+                                 f"`{ctx.clean_prefix}portfolio` for live equity",
+                                 C_GREEN if st["realized"] >= 0 else C_DARKRED, fields,
+                                 footer="Win rate counts sells made since v6.3.0 · virtual money"))
+
+
+# ═════════════════════════ 🌆 closing recap ═════════════════════════
+async def md_build_recap(cfg: dict, weekly: bool | None = None) -> tuple:
+    """End-of-day wrap (or a weekly wrap on Fridays) → (embed, png). Fails soft like the brief."""
+    tz = ZoneInfo(cfg.get("tz") or "UTC")
+    now = datetime.now(tz)
+    weekly = (now.weekday() == 4) if weekly is None else weekly
+    bars, period = (5, "week") if weekly else (1, "day")
+    watch = list(dict.fromkeys(cfg.get("symbols") or MD_DEFAULT_DAILY))[:12]
+    core_syms = [s for _, s in _MD_BRIEF_CORE]
+    core, wres, sectors = await asyncio.gather(
+        md_many(core_syms, lambda x: md_series(x, "3mo")),
+        md_many(watch, lambda x: md_series(x, "3mo")),
+        mx_sector_perf(), return_exceptions=True)
+
+    def pct_of(s):
+        return None if isinstance(s, BaseException) else mx_period_pct(s.c, bars)
+
+    def line(lbl, s):
+        if isinstance(s, BaseException):
+            return f"▫️ **{lbl}** — n/a"
+        p = pct_of(s)
+        return f"{md_arrow(p)} **{lbl}** `{md_fmt_price(s.price)}` {md_fmt_pct(p)}"
+
+    fields, tiles = [], []
+    if not isinstance(core, BaseException):
+        fields.append(("Markets", "\n".join(line(lbl, core[s]) for lbl, s in _MD_BRIEF_CORE[:5]), True))
+        fields.append(("Macro", "\n".join(line(lbl, core[s]) for lbl, s in _MD_BRIEF_CORE[5:]), True))
+    ranked = []
+    if not isinstance(wres, BaseException):
+        for sym in watch:
+            s = wres[sym]
+            lab = sym.replace("-USD", "")
+            p = pct_of(s)
+            tiles.append((lab, "n/a" if isinstance(s, BaseException) else md_fmt_price(s.price), p))
+            if p is not None:
+                ranked.append((p, lab, s))
+    ranked.sort(key=lambda r: r[0], reverse=True)
+    if ranked:
+        green = sum(1 for r in ranked if r[0] > 0)
+        fields.append((f"Watchlist this {period} · {green}/{len(ranked)} green",
+                       "\n".join(f"{md_arrow(p)} **{lab}** {md_fmt_pct(p)} · `{md_fmt_price(s.price)}`"
+                                 for p, lab, s in ranked), False))
+        fields.append(("🏅 Leader", f"**{ranked[0][1]}** {md_fmt_pct(ranked[0][0])}", True))
+        fields.append(("🐌 Laggard", f"**{ranked[-1][1]}** {md_fmt_pct(ranked[-1][0])}", True))
+    if not isinstance(sectors, BaseException):
+        k = "w1" if weekly else "d1"
+        srt = sorted((r for r in sectors if r[k] is not None and r["sym"] != "SPY"), key=lambda r: r[k], reverse=True)
+        if srt:
+            fields.append((f"Sectors ({'1W' if weekly else '1D'})",
+                           "🟢 " + " · ".join(f"{r['name']} {r[k]:+.1f}%" for r in srt[:3]) +
+                           "\n🔴 " + " · ".join(f"{r['name']} {r[k]:+.1f}%" for r in srt[::-1][:3]), False))
+    vix = None if isinstance(core, BaseException) else core.get("^VIX")
+    mood = ""
+    if vix is not None and not isinstance(vix, BaseException):
+        lvl = vix.price
+        mood = ("😌 calm" if lvl < 15 else "🙂 normal" if lvl < 20 else "😬 nervous" if lvl < 30 else "😱 fearful")
+        mood = f"Volatility: VIX **{lvl:.1f}** — {mood}"
+    title = (f"📅 Weekly Wrap — week ending {now.strftime('%d %b %Y')}" if weekly
+             else f"🌆 Closing Recap — {now.strftime('%a %d %b %Y')}")
+    png = await asyncio.to_thread(md_render_heat, tiles or [("—", "no data", None)],
+                                  "Weekly Wrap" if weekly else "Closing Recap",
+                                  now.strftime("%A %d %B %Y · %H:%M ") + (cfg.get("tz") or "UTC") +
+                                  (" · 5-day change" if weekly else " · 1-day change"))
+    e = _md_embed(title, mood, C_PURPLE if weekly else C_BLURPLE, fields, image="attachment://md_recap.png")
+    return e, png
+
+
+async def _mx_post_recap(guild: discord.Guild, cfg: dict, *, channel=None, weekly: bool | None = None):
+    ch = channel or guild.get_channel(int(cfg.get("channel_id") or 0))
+    if ch is None:
+        return False
+    e, png = await md_build_recap(cfg, weekly)
+    if cfg.get("role_id") and channel is None:
+        e.description = f"<@&{cfg['role_id']}>\n" + (e.description or "")
+    await send_v2(ch, e, file=_md_file(png, "md_recap.png"),
+                  allowed_mentions=discord.AllowedMentions(roles=True, everyone=False, users=False))
+    return True
+
+
+def _mx_recap_view(cfg: dict) -> dict:
+    """Projects the recap settings onto the shape md_brief_due() understands."""
+    return {"enabled": cfg.get("recap"), "channel_id": cfg.get("channel_id"), "time": cfg.get("recap_time") or "16:15",
+            "tz": cfg.get("tz"), "weekdays_only": cfg.get("weekdays_only", True), "last": cfg.get("recap_last")}
+
+
+@tasks.loop(seconds=60)
+async def _mx_recap_loop():
+    for gid, g in list(_MD["guilds"].items()):
+        cfg = g.get("daily") or {}
+        if not md_brief_due(_mx_recap_view(cfg)):
+            continue
+        guild = bot.get_guild(int(gid))
+        if guild is None:
+            continue
+        cfg["recap_last"] = datetime.now(ZoneInfo(cfg.get("tz") or "UTC")).strftime("%Y-%m-%d")   # mark first
+        _md_mark()
+        _md_flush()
+        try:
+            await _mx_post_recap(guild, cfg)
+        except (discord.Forbidden, discord.HTTPException) as exc:
+            _log.warning("closing recap for %s failed: %s", gid, exc)
+        except Exception as exc:
+            report_exception(exc, kind="loop", where=f"marketrecap:{gid}")
+        await asyncio.sleep(2)
+
+
+@_md_sub(cmd_md_daily, "recap", aliases=["close", "wrap"])
+@_md_daily_admin()
+async def cmd_mx_daily_recap(ctx, mode: str = None, at: str = None):
+    """,marketdaily recap on|off|now|weekly [HH:MM] — end-of-day recap (weekly wrap on Fridays)"""
+    cfg = _md_daily_cfg(ctx.guild.id)
+    m = (mode or "").lower()
+    if m in ("now", "preview", "test", "weekly", "week"):
+        async with ctx.typing():
+            await _mx_post_recap(ctx.guild, cfg, channel=ctx.channel, weekly=True if m.startswith("week") else None)
+        return
+    if m in ("on", "enable", "yes"):
+        if not cfg.get("channel_id"):
+            raise MarketError(f"Set a channel first: `{ctx.clean_prefix}marketdaily setup #channel`.")
+        cfg["recap"] = True
+        if at:
+            cfg["recap_time"] = _md_parse_hhmm(at)
+    elif m in ("off", "disable", "no"):
+        cfg["recap"] = False
+    elif m:
+        cfg["recap_time"] = _md_parse_hhmm(m)               # `,marketdaily recap 16:30`
+    _md_mark()
+    _md_flush()
+    await send_v2(ctx, _md_daily_status(ctx, cfg))
+
+
+# ═════════════════════════ loops + help ═════════════════════════
+@_mx_order_loop.before_loop
+@_mx_recap_loop.before_loop
+async def _mx_before():
+    await bot.wait_until_ready()
+
+
+@_mx_order_loop.error
+@_mx_recap_loop.error
+async def _mx_loop_error(exc):
+    report_exception(exc, kind="loop", where="marketdesk-pro:loop")
+
+
+@bot.listen("on_ready")
+async def _mx_on_ready():
+    for lp in (_mx_order_loop, _mx_recap_loop):
+        if not lp.is_running():
+            lp.start()
+    _log.info("market desk: data feed = %s%s", "Twelve Data" if (_TD_KEY and _TD_PRIMARY) else "Yahoo",
+              " (+ Twelve Data backup)" if (_TD_KEY and not _TD_PRIMARY) else "")
+
+
+HELP_CATEGORY_BLURB["market_desk"] = "quotes, charts, backtests, screener, alerts, paper orders, daily brief + recap"
 _COMMAND_META_CACHE = None
 
 

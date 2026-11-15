@@ -1,0 +1,6 @@
+discord.py>=2.6      # Components V2 (LayoutView) is required
+Pillow>=10.0
+aiohttp>=3.9
+# optional
+anthropic            # ,ai chat (needs ANTHROPIC_API_KEY)
+yt-dlp               # ,repost (also needs ffmpeg on PATH)
